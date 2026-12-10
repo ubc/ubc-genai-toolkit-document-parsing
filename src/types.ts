@@ -159,6 +159,60 @@ export interface DocumentParsingConfig extends ModuleConfig {
    * Defaults to 5. Set to 0 (or any value <= 0) to disable the heuristic.
    */
   decorativeImageSlideThreshold?: number;
+
+  /**
+   * Size limits applied while parsing. Any limit you leave out uses its
+   * default (see {@link DEFAULT_DOCUMENT_PARSING_LIMITS}). Set a limit to
+   * `Infinity` to turn it off.
+   *
+   * A document that exceeds a limit is rejected with a
+   * {@link DocumentLimitError} (a {@link ParsingError} with code 413). The
+   * image limits never fail a parse: images over them are skipped.
+   */
+  limits?: Partial<DocumentParsingLimits>;
+
+  /**
+   * Escape characters in document text that a Markdown renderer would
+   * otherwise treat as raw HTML or link syntax, so the text displays
+   * literally. Defaults to `false`.
+   *
+   * When enabled:
+   * - DOCX and HTML: `<` in text is written as `\<`.
+   * - PPTX: `\`, `<`, `[` and `]` in slide text and notes are backslash-escaped.
+   * - PDF: `<` in extracted text is written as `\<`.
+   * - Image descriptions: `<` is written as `\<`.
+   * - Markdown (`.md`) input is returned unchanged.
+   *
+   * Parsed content always comes from an uploaded document, so render it
+   * with a sanitizing Markdown renderer either way.
+   */
+  escapeHtml?: boolean;
+}
+
+/**
+ * Size limits applied while parsing. See {@link DocumentParsingConfig.limits}.
+ */
+export interface DocumentParsingLimits {
+  /** Largest input file, in bytes. Default 100 MB. */
+  maxInputBytes: number;
+  /** Most files inside a DOCX or PPTX archive. Default 10,000. */
+  maxZipEntries: number;
+  /** Largest single file inside a DOCX or PPTX archive once uncompressed, in bytes. Default 100 MB. */
+  maxZipEntryBytes: number;
+  /** Largest total uncompressed size of a DOCX or PPTX archive, in bytes. Default 500 MB. */
+  maxZipTotalBytes: number;
+  /** Most pages in a PDF, or slides in a PPTX. Default 2,000. */
+  maxPages: number;
+  /** Most paragraphs in a DOCX. Default 50,000. */
+  maxDocxParagraphs: number;
+  /** Deepest element nesting in an HTML file. Default 1,000. */
+  maxHtmlNestingDepth: number;
+  /** Largest embedded image passed to the image describer, in pixels (PDF). Larger images are skipped. Default 50,000,000. */
+  maxImagePixels: number;
+  /** Largest embedded image passed to the image describer, in bytes (DOCX, PPTX). Larger images are skipped. Default 20 MB. */
+  maxImageBytes: number;
+  /** Most distinct images described per document. Further images are skipped. Default 200. */
+  maxImagesToDescribe: number;
 }
 
 /**

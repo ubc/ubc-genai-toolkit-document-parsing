@@ -13,8 +13,25 @@ import {
 	SupportedInputMimeType,
 	SupportedInputExtension,
 	EmbeddedImage,
+	DocumentParsingLimits,
 } from './types';
-import { UnsupportedFileTypeError, ParsingError } from './error';
+import { UnsupportedFileTypeError, ParsingError, DocumentLimitError } from './error';
+import { resolveLimits } from './limits';
+import {
+	readParagraphRuns,
+	readRelationships,
+	readSlideIds,
+	readEmbedIds,
+	countDocxParagraphs,
+} from './ooxml';
+import {
+	markdownToPlainText,
+	estimateHtmlNestingDepth,
+	isAllowedLinkHref,
+	isAllowedImageSrc,
+	escapeAngleBrackets,
+	escapePlainTextForMarkdown,
+} from './text-safety';
 import * as path from 'path';
 import * as fs from 'fs/promises';
 import { createHash } from 'crypto';
@@ -23,7 +40,6 @@ import { createHash } from 'crypto';
 import pdf2md from '@opendocsg/pdf2md';
 import mammoth from 'mammoth';
 import TurndownService from 'turndown';
-import markdownToText from 'markdown-to-text';
 import JSZip from 'jszip';
 import { PNG } from 'pngjs';
 
@@ -57,6 +73,26 @@ const MAX_PDF_IMAGE_DIMENSION = 1500;
  */
 const PDF2MD_PAGE_BREAK_MARKER = '<!-- PAGE_BREAK -->';
 
+/** How long to wait for pdfjs to provide a decoded image before skipping it. */
+const PDF_OBJECT_TIMEOUT_MS = 10_000;
+
+/** HTML elements whose content is never document text, dropped from Markdown output. */
+const NON_CONTENT_ELEMENTS: Array<keyof HTMLElementTagNameMap> = [
+	'script',
+	'style',
+	'noscript',
+	'iframe',
+	'object',
+	'embed',
+];
+
+/** Per-parse state for archive reads. */
+interface ZipReadContext {
+	filePath: string;
+	/** Uncompressed bytes read from the archive so far. */
+	bytesRead: number;
+}
+
 /** Maps common image file extensions found in PPTX archives to MIME types. */
 const IMAGE_EXTENSION_MIME_TYPES: Record<string, string> = {
 	'.png': 'image/png',
@@ -84,6 +120,8 @@ export class DocumentParsingModule {
 	private config: DocumentParsingConfig;
 	private logger: LoggerInterface;
 	private turndownService: TurndownService;
+	private limits: DocumentParsingLimits;
+	private fileTypeModule?: Promise<any>;
 
 	/**
 	 * Creates an instance of DocumentParsingModule.
@@ -98,8 +136,9 @@ export class DocumentParsingModule {
 		);
 		// Ensure a logger is available
 		this.logger = this.config.logger || new NoopLogger();
+		this.limits = resolveLimits(config?.limits);
 		// Initialize Turndown service for HTML -> Markdown conversion
-		this.turndownService = new TurndownService();
+		this.turndownService = this._createTurndownService();
 
 		if (this.config.debug) {
 			this.logger.debug('DocumentParsingModule initialized', { config: this.config });
@@ -124,11 +163,22 @@ export class DocumentParsingModule {
 		const { filePath } = input;
 
 		// Basic check for file existence
+		let fileSize: number;
 		try {
 			await fs.access(filePath);
+			fileSize = (await fs.stat(filePath)).size;
 		} catch (error) {
 			this.logger.error('File not accessible', { filePath, error });
 			throw new ParsingError('File not found or inaccessible', filePath, error);
+		}
+		if (fileSize > this.limits.maxInputBytes) {
+			throw new DocumentLimitError(
+				'maxInputBytes',
+				this.limits.maxInputBytes,
+				fileSize,
+				filePath,
+				'File size'
+			);
 		}
 
 		// --- Step 4: Implement File Type Detection ---
@@ -199,6 +249,163 @@ export class DocumentParsingModule {
 	}
 
 	// --- Internal Helper Methods ---
+
+	/**
+	 * Creates the HTML-to-Markdown converter. Content of non-text elements
+	 * (scripts, styles, embedded objects) is dropped, links keep their text
+	 * but lose targets with an unexpected scheme, and with `escapeHtml` a `<`
+	 * in text is written as `\<`.
+	 */
+	private _createTurndownService(): TurndownService {
+		const service = new TurndownService();
+		service.remove(NON_CONTENT_ELEMENTS);
+		service.addRule('linkWithUnexpectedScheme', {
+			filter: (node) => {
+				if (node.nodeName !== 'A') return false;
+				const href = node.getAttribute('href');
+				return href !== null && href !== '' && !isAllowedLinkHref(href);
+			},
+			replacement: (content) => content,
+		});
+		service.addRule('imageWithUnexpectedSource', {
+			filter: (node) => {
+				if (node.nodeName !== 'IMG') return false;
+				const src = node.getAttribute('src');
+				return src !== null && src !== '' && !isAllowedImageSrc(src, [DOCX_IMAGE_PLACEHOLDER_SCHEME]);
+			},
+			replacement: () => '',
+		});
+		if (this.config.escapeHtml) {
+			const escape = service.escape.bind(service);
+			service.escape = (text: string) => escapeAngleBrackets(escape(text));
+		}
+		return service;
+	}
+
+	/** Applies `escapeHtml` to an image description, when enabled. */
+	private _descriptionText(description: string): string {
+		return this.config.escapeHtml ? escapeAngleBrackets(description) : description;
+	}
+
+	/** Loads the ESM-only `file-type` package once (via the Function constructor so tsc keeps it a dynamic import). */
+	private _loadFileType(): Promise<any> {
+		if (!this.fileTypeModule) {
+			const dynamicImport = new Function('specifier', 'return import(specifier)');
+			this.fileTypeModule = dynamicImport('file-type');
+		}
+		return this.fileTypeModule!;
+	}
+
+	/**
+	 * Checks an embedded image before it goes to the describer: it must be
+	 * within `maxImageBytes` and its bytes must be a raster image a vision
+	 * model can read. Returns the MIME type sniffed from the bytes, or
+	 * undefined to skip the image.
+	 */
+	private async _checkEmbeddedImage(
+		data: Buffer,
+		filePath: string,
+		label: string
+	): Promise<string | undefined> {
+		if (data.length > this.limits.maxImageBytes) {
+			this.logger.warn('Embedded image is larger than limits.maxImageBytes; skipping', {
+				filePath,
+				image: label,
+				bytes: data.length,
+			});
+			return undefined;
+		}
+		const fileType = await this._loadFileType();
+		const sniffed = await fileType.fileTypeFromBuffer(data);
+		const mimeType: string | undefined = sniffed?.mime;
+		if (!mimeType || !this._isDescribableImage(mimeType)) {
+			this.logger.debug('Embedded file is not a describable image; skipping', {
+				filePath,
+				image: label,
+				mimeType,
+			});
+			return undefined;
+		}
+		return mimeType;
+	}
+
+	/**
+	 * Opens a DOCX or PPTX archive and checks its entry count and declared
+	 * uncompressed sizes against the limits.
+	 */
+	private async _openZip(buffer: Buffer, filePath: string): Promise<JSZip> {
+		const zip = await JSZip.loadAsync(buffer);
+		const entries = Object.values(zip.files).filter((entry) => !entry.dir);
+		if (entries.length > this.limits.maxZipEntries) {
+			throw new DocumentLimitError('maxZipEntries', this.limits.maxZipEntries, entries.length, filePath, 'Number of files in the document archive');
+		}
+		let total = 0;
+		for (const entry of entries) {
+			const declared = (entry as any)._data?.uncompressedSize;
+			if (typeof declared === 'number') {
+				if (declared > this.limits.maxZipEntryBytes) {
+					throw new DocumentLimitError('maxZipEntryBytes', this.limits.maxZipEntryBytes, declared, filePath, `Uncompressed size of ${entry.name}`);
+				}
+				total += declared;
+			}
+		}
+		if (total > this.limits.maxZipTotalBytes) {
+			throw new DocumentLimitError('maxZipTotalBytes', this.limits.maxZipTotalBytes, total, filePath, 'Total uncompressed size of the document archive');
+		}
+		return zip;
+	}
+
+	/**
+	 * Reads one archive entry, stopping as soon as it grows past
+	 * `maxZipEntryBytes` or the archive's reads pass `maxZipTotalBytes`
+	 * (the sizes declared in an archive can be wrong). Returns undefined when
+	 * the entry does not exist.
+	 */
+	private async _readZipBytes(zip: JSZip, entryPath: string, ctx: ZipReadContext): Promise<Buffer | undefined> {
+		const file = zip.file(entryPath);
+		if (!file) {
+			return undefined;
+		}
+		const chunks: Uint8Array[] = [];
+		let entryBytes = 0;
+		await new Promise<void>((resolve, reject) => {
+			// internalStream is part of jszip's runtime API but missing from its type definitions.
+			const stream = (file as any).internalStream('uint8array');
+			let failed = false;
+			const fail = (error: Error) => {
+				if (!failed) {
+					failed = true;
+					stream.pause();
+					reject(error);
+				}
+			};
+			stream
+				.on('data', (chunk: Uint8Array) => {
+					if (failed) return;
+					entryBytes += chunk.length;
+					ctx.bytesRead += chunk.length;
+					if (entryBytes > this.limits.maxZipEntryBytes) {
+						fail(new DocumentLimitError('maxZipEntryBytes', this.limits.maxZipEntryBytes, undefined, ctx.filePath, `Uncompressed size of ${entryPath}`));
+					} else if (ctx.bytesRead > this.limits.maxZipTotalBytes) {
+						fail(new DocumentLimitError('maxZipTotalBytes', this.limits.maxZipTotalBytes, undefined, ctx.filePath, 'Total uncompressed size of the document archive'));
+					} else {
+						chunks.push(chunk);
+					}
+				})
+				.on('error', (error: Error) => fail(error))
+				.on('end', () => {
+					if (!failed) resolve();
+				})
+				.resume();
+		});
+		return Buffer.concat(chunks);
+	}
+
+	/** Reads one archive entry as UTF-8 text (see {@link _readZipBytes}). */
+	private async _readZipText(zip: JSZip, entryPath: string, ctx: ZipReadContext): Promise<string | undefined> {
+		const bytes = await this._readZipBytes(zip, entryPath, ctx);
+		return bytes === undefined ? undefined : bytes.toString('utf8');
+	}
 
 	/**
 	 * Detects the file type using MIME type first, then falling back to extension.
@@ -286,6 +493,7 @@ export class DocumentParsingModule {
 		try {
 			// Read the file content into a buffer
 			const pdfBuffer = await fs.readFile(filePath);
+			await this._checkPdfPageCount(pdfBuffer, filePath);
 
 			// Pass the buffer to pdf2md. Its output joins pages with an HTML
 			// comment marker, which we use to keep image descriptions with their
@@ -317,7 +525,7 @@ export class DocumentParsingModule {
 								return;
 							}
 							const pageNumber = entry.image.pageNumber ?? 0;
-							const block = `> [Image, page ${pageNumber}] ${description}`;
+							const block = `> [Image, page ${pageNumber}] ${this._descriptionText(description)}`;
 							const list = entriesByPage.get(pageNumber);
 							if (list) {
 								list.push({ ratio: entry.splitRatio, block });
@@ -351,6 +559,7 @@ export class DocumentParsingModule {
 			}
 
 			const markdownContent = pageMarkdowns
+				.map((page) => (this.config.escapeHtml ? escapeAngleBrackets(page) : page))
 				.map((page) => page.trim())
 				.filter((page) => page.length > 0)
 				.join('\n\n');
@@ -359,9 +568,12 @@ export class DocumentParsingModule {
 				return markdownContent;
 			} else {
 				// Convert markdown to text
-				return markdownToText(markdownContent);
+				return markdownToPlainText(markdownContent);
 			}
 		} catch (error) {
+			if (error instanceof DocumentLimitError) {
+				throw error;
+			}
 			this.logger.error('PDF parsing failed', { filePath, error });
 			throw new ParsingError('Failed to parse PDF file', filePath, error);
 		}
@@ -451,10 +663,7 @@ export class DocumentParsingModule {
 	 * a paragraph boundary; it defaults to 1 (append) when text geometry is
 	 * unavailable.
 	 */
-	private async _extractPdfImages(
-		pdfBuffer: Buffer,
-		filePath: string
-	): Promise<Array<{ image: EmbeddedImage; splitRatio: number }>> {
+	private async _openPdfjsDocument(pdfBuffer: Buffer): Promise<{ pdfjs: any; doc: any }> {
 		// pdfjs-dist v4 is ESM-only; dynamic-import it the same way as file-type
 		// (via Function constructor to survive the tsc CommonJS transform).
 		const dynamicImport = new Function('specifier', 'return import(specifier)');
@@ -478,12 +687,38 @@ export class DocumentParsingModule {
 				useSystemFonts: true,
 				isEvalSupported: false,
 				verbosity: 0,
+				// Images over the pixel limit are not decoded at all.
+				maxImageSize: Number.isFinite(this.limits.maxImagePixels) ? this.limits.maxImagePixels : -1,
 			}).promise;
 		} finally {
 			if (foreignWorker) {
 				globalScope.pdfjsWorker = foreignWorker;
 			}
 		}
+		return { pdfjs, doc };
+	}
+
+	/** Refuses a PDF with more pages than `maxPages`, before any text extraction. */
+	private async _checkPdfPageCount(pdfBuffer: Buffer, filePath: string): Promise<void> {
+		if (!Number.isFinite(this.limits.maxPages)) {
+			return;
+		}
+		// pdfjs may transfer (detach) the buffer it is given, so it gets a copy.
+		const { doc } = await this._openPdfjsDocument(Buffer.from(pdfBuffer));
+		try {
+			if (doc.numPages > this.limits.maxPages) {
+				throw new DocumentLimitError('maxPages', this.limits.maxPages, doc.numPages, filePath, 'Number of pages');
+			}
+		} finally {
+			await doc.destroy();
+		}
+	}
+
+	private async _extractPdfImages(
+		pdfBuffer: Buffer,
+		filePath: string
+	): Promise<Array<{ image: EmbeddedImage; splitRatio: number }>> {
+		const { pdfjs, doc } = await this._openPdfjsDocument(pdfBuffer);
 
 		const results: Array<{ image: EmbeddedImage; splitRatio: number }> = [];
 		try {
@@ -622,17 +857,25 @@ export class DocumentParsingModule {
 	 * page-local store first and falling back to the document-common store.
 	 */
 	private _resolvePdfObject(page: any, objId: string): Promise<any> {
-		return new Promise((resolve, reject) => {
-			try {
-				page.objs.get(objId, (obj: any) => resolve(obj));
-			} catch {
+		// pdfjs keeps images used on several pages in the document-wide store
+		// under ids starting with "g_"; everything else is page-local.
+		const store = objId.startsWith('g_') ? page.commonObjs : page.objs;
+		let timer: NodeJS.Timeout | undefined;
+		return Promise.race([
+			new Promise<any>((resolve, reject) => {
 				try {
-					page.commonObjs.get(objId, (obj: any) => resolve(obj));
+					store.get(objId, (obj: any) => resolve(obj));
 				} catch (error) {
 					reject(error);
 				}
-			}
-		});
+			}),
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(
+					() => reject(new Error(`Timed out waiting for PDF image ${objId}`)),
+					PDF_OBJECT_TIMEOUT_MS
+				);
+			}),
+		]).finally(() => clearTimeout(timer));
 	}
 
 	/**
@@ -649,6 +892,9 @@ export class DocumentParsingModule {
 		// number in the hundreds in a typeset PDF.
 		if (width < MIN_PDF_IMAGE_DIMENSION || height < MIN_PDF_IMAGE_DIMENSION) {
 			return undefined;
+		}
+		if (width * height > this.limits.maxImagePixels) {
+			return undefined; // Over limits.maxImagePixels.
 		}
 
 		const src: Uint8Array = imgObj.data;
@@ -758,6 +1004,18 @@ export class DocumentParsingModule {
 		try {
 			const describer = this.config.imageDescriber;
 
+			// 0. Check the archive and paragraph count before conversion.
+			const docxBuffer = await fs.readFile(filePath);
+			const zip = await this._openZip(docxBuffer, filePath);
+			const ctx: ZipReadContext = { filePath, bytesRead: 0 };
+			const documentXml = await this._readZipText(zip, 'word/document.xml', ctx);
+			if (documentXml !== undefined) {
+				const paragraphs = countDocxParagraphs(documentXml);
+				if (paragraphs > this.limits.maxDocxParagraphs) {
+					throw new DocumentLimitError('maxDocxParagraphs', this.limits.maxDocxParagraphs, paragraphs, filePath, 'Number of paragraphs');
+				}
+			}
+
 			// 1. Convert DOCX to HTML, intercepting embedded images. Each
 			// describable image is collected and replaced by a positional
 			// placeholder URI so its description can be inlined at the exact spot
@@ -770,9 +1028,9 @@ export class DocumentParsingModule {
 						return { src: '' };
 					}
 					try {
-						const mimeType: string =
+						const declaredType: string =
 							image.contentType || 'application/octet-stream';
-						if (!this._isDescribableImage(mimeType)) {
+						if (!this._isDescribableImage(declaredType)) {
 							return { src: '' }; // Vector/unknown formats vision models can't read.
 						}
 						// Newer mammoth exposes readAsBase64String; older read('base64').
@@ -780,9 +1038,14 @@ export class DocumentParsingModule {
 							typeof image.readAsBase64String === 'function'
 								? await image.readAsBase64String()
 								: await image.read('base64');
+						const data = Buffer.from(base64, 'base64');
+						const mimeType = await this._checkEmbeddedImage(data, filePath, `image ${collectedImages.length + 1}`);
+						if (!mimeType) {
+							return { src: '' };
+						}
 						const index = collectedImages.length;
 						collectedImages.push({
-							data: Buffer.from(base64, 'base64'),
+							data,
 							mimeType,
 							source: 'docx',
 							imageIndex: index,
@@ -799,7 +1062,8 @@ export class DocumentParsingModule {
 			);
 			const { value: htmlContent } = await mammoth.convertToHtml(
 				{ path: filePath },
-				{ convertImage }
+				// Images linked from outside the document are never read from disk.
+				{ convertImage, externalFileAccess: false } as any
 			);
 
 			// 2. Convert HTML to Markdown
@@ -824,7 +1088,7 @@ export class DocumentParsingModule {
 					placeholderRegex,
 					(_match, indexStr) => {
 						const description = descriptions[parseInt(indexStr, 10)];
-						return description ? `> [Image] ${description}` : '';
+						return description ? `> [Image] ${this._descriptionText(description)}` : '';
 					}
 				);
 			}
@@ -837,9 +1101,12 @@ export class DocumentParsingModule {
 				return markdownContent;
 			} else {
 				// 5. Convert Markdown to Text
-				return markdownToText(markdownContent);
+				return markdownToPlainText(markdownContent);
 			}
 		} catch (error) {
+			if (error instanceof DocumentLimitError) {
+				throw error;
+			}
 			this.logger.error('DOCX parsing failed', { filePath, error });
 			throw new ParsingError('Failed to parse DOCX file', filePath, error);
 		}
@@ -858,11 +1125,15 @@ export class DocumentParsingModule {
 		this.logger.debug('Parsing PPTX', { filePath, outputFormat });
 		try {
 			const buffer = await fs.readFile(filePath);
-			const zip = await JSZip.loadAsync(buffer);
+			const zip = await this._openZip(buffer, filePath);
+			const ctx: ZipReadContext = { filePath, bytesRead: 0 };
 
-			const slidePaths = await this._getOrderedSlidePaths(zip);
+			const slidePaths = await this._getOrderedSlidePaths(zip, ctx);
 			if (slidePaths.length === 0) {
 				this.logger.warn('No slides found in PPTX', { filePath });
+			}
+			if (slidePaths.length > this.limits.maxPages) {
+				throw new DocumentLimitError('maxPages', this.limits.maxPages, slidePaths.length, filePath, 'Number of slides');
 			}
 
 			const describer = this.config.imageDescriber;
@@ -880,17 +1151,17 @@ export class DocumentParsingModule {
 			for (let i = 0; i < slidePaths.length; i++) {
 				const slideNumber = i + 1;
 				const slidePath = slidePaths[i];
-				const slideXml = await zip.file(slidePath)?.async('string');
+				const slideXml = await this._readZipText(zip, slidePath, ctx);
 				if (!slideXml) {
 					continue;
 				}
 				const images = describer
-					? await this._extractSlideImages(zip, slidePath, slideXml, slideNumber)
+					? await this._extractSlideImages(zip, slidePath, slideXml, slideNumber, ctx)
 					: [];
 				slides.push({
 					slideNumber,
 					slideText: this._extractTextFromSlideXml(slideXml),
-					notes: await this._extractSlideNotes(zip, slidePath),
+					notes: await this._extractSlideNotes(zip, slidePath, ctx),
 					images,
 					descriptions: new Array(images.length),
 				});
@@ -930,20 +1201,22 @@ export class DocumentParsingModule {
 			const slideBlocks: string[] = [];
 			for (const slide of slides) {
 				const parts: string[] = [`## Slide ${slide.slideNumber}`];
+				const plain = (text: string) =>
+					this.config.escapeHtml ? escapePlainTextForMarkdown(text) : text;
 				if (slide.slideText.trim()) {
-					parts.push(slide.slideText.trim());
+					parts.push(plain(slide.slideText.trim()));
 				}
 
 				let slideDescribedCount = 0;
 				for (const description of slide.descriptions) {
 					if (description) {
 						slideDescribedCount++;
-						parts.push(`> [Image] ${description}`);
+						parts.push(`> [Image] ${this._descriptionText(description)}`);
 					}
 				}
 
 				if (slide.notes.trim()) {
-					parts.push(`### Notes\n\n${slide.notes.trim()}`);
+					parts.push(`### Notes\n\n${plain(slide.notes.trim())}`);
 				}
 
 				describedImageCount += slideDescribedCount;
@@ -955,7 +1228,7 @@ export class DocumentParsingModule {
 					await onSlide({
 						slideNumber: slide.slideNumber,
 						markdown: slideMarkdown,
-						text: markdownToText(slideMarkdown),
+						text: markdownToPlainText(slideMarkdown),
 						describedImageCount: slideDescribedCount,
 					});
 				}
@@ -973,7 +1246,7 @@ export class DocumentParsingModule {
 			if (outputFormat === 'markdown') {
 				return markdownContent;
 			} else {
-				return markdownToText(markdownContent);
+				return markdownToPlainText(markdownContent);
 			}
 		} catch (error) {
 			if (error instanceof ToolkitError) {
@@ -989,19 +1262,15 @@ export class DocumentParsingModule {
 	 * presentation relationships when available, falling back to a numeric sort
 	 * of the slide files if the ordering metadata is missing or malformed.
 	 */
-	private async _getOrderedSlidePaths(zip: JSZip): Promise<string[]> {
+	private async _getOrderedSlidePaths(zip: JSZip, ctx: ZipReadContext): Promise<string[]> {
 		const numericSortFallback = (): string[] =>
 			Object.keys(zip.files)
 				.filter((name) => /^ppt\/slides\/slide\d+\.xml$/.test(name))
 				.sort((a, b) => this._slideFileNumber(a) - this._slideFileNumber(b));
 
 		try {
-			const presentationXml = await zip
-				.file('ppt/presentation.xml')
-				?.async('string');
-			const relsXml = await zip
-				.file('ppt/_rels/presentation.xml.rels')
-				?.async('string');
+			const presentationXml = await this._readZipText(zip, 'ppt/presentation.xml', ctx);
+			const relsXml = await this._readZipText(zip, 'ppt/_rels/presentation.xml.rels', ctx);
 
 			if (!presentationXml || !relsXml) {
 				return numericSortFallback();
@@ -1018,10 +1287,8 @@ export class DocumentParsingModule {
 
 			// Read the ordered list of slide relationship ids from the deck.
 			const orderedPaths: string[] = [];
-			const sldIdRegex = /<p:sldId\b[^>]*\br:id="([^"]+)"/g;
-			let match: RegExpExecArray | null;
-			while ((match = sldIdRegex.exec(presentationXml)) !== null) {
-				const slidePath = relIdToPath.get(match[1]);
+			for (const relId of readSlideIds(presentationXml)) {
+				const slidePath = relIdToPath.get(relId);
 				if (slidePath && zip.file(slidePath)) {
 					orderedPaths.push(slidePath);
 				}
@@ -1029,6 +1296,9 @@ export class DocumentParsingModule {
 
 			return orderedPaths.length > 0 ? orderedPaths : numericSortFallback();
 		} catch (error) {
+			if (error instanceof DocumentLimitError) {
+				throw error;
+			}
 			this.logger.warn(
 				'Failed to read PPTX slide order; falling back to numeric sort',
 				{ error }
@@ -1104,9 +1374,16 @@ export class DocumentParsingModule {
 		}
 
 		// Describe each unique, non-decorative image exactly once.
-		const hashesToDescribe = [...representativeByHash.keys()].filter(
+		const candidateHashes = [...representativeByHash.keys()].filter(
 			(hash) => !decorativeHashes.has(hash)
 		);
+		const hashesToDescribe = candidateHashes.slice(0, this.limits.maxImagesToDescribe);
+		if (candidateHashes.length > hashesToDescribe.length) {
+			this.logger.warn(
+				`${logContext.docType} has more images than limits.maxImagesToDescribe; describing the first ${hashesToDescribe.length}`,
+				{ filePath: logContext.filePath, images: candidateHashes.length }
+			);
+		}
 		const descriptionByHash = new Map<string, string | undefined>();
 		const concurrency = Math.max(1, this.config.imageConcurrency ?? 5);
 		await this._mapWithConcurrency(hashesToDescribe, concurrency, async (hash) => {
@@ -1162,16 +1439,8 @@ export class DocumentParsingModule {
 	 */
 	private _extractTextFromSlideXml(slideXml: string): string {
 		const paragraphs: string[] = [];
-		const paragraphRegex = /<a:p\b[^>]*>([\s\S]*?)<\/a:p>/g;
-		let pMatch: RegExpExecArray | null;
-		while ((pMatch = paragraphRegex.exec(slideXml)) !== null) {
-			const runs: string[] = [];
-			const runRegex = /<a:t>([\s\S]*?)<\/a:t>/g;
-			let rMatch: RegExpExecArray | null;
-			while ((rMatch = runRegex.exec(pMatch[1])) !== null) {
-				runs.push(this._decodeXmlEntities(rMatch[1]));
-			}
-			const line = runs.join('').trim();
+		for (const runs of readParagraphRuns(slideXml)) {
+			const line = runs.map((run) => this._decodeXmlEntities(run)).join('').trim();
 			if (line) {
 				paragraphs.push(line);
 			}
@@ -1182,9 +1451,10 @@ export class DocumentParsingModule {
 	/** Extracts speaker-notes text for a given slide, if a notes slide exists. */
 	private async _extractSlideNotes(
 		zip: JSZip,
-		slidePath: string
+		slidePath: string,
+		ctx: ZipReadContext
 	): Promise<string> {
-		const relsXml = await this._readSlideRels(zip, slidePath);
+		const relsXml = await this._readSlideRels(zip, slidePath, ctx);
 		if (!relsXml) {
 			return '';
 		}
@@ -1196,7 +1466,7 @@ export class DocumentParsingModule {
 			return '';
 		}
 		const notesPath = this._resolveZipPath(baseDir, notesRel.target);
-		const notesXml = await zip.file(notesPath)?.async('string');
+		const notesXml = await this._readZipText(zip, notesPath, ctx);
 		return notesXml ? this._extractTextFromSlideXml(notesXml) : '';
 	}
 
@@ -1208,9 +1478,10 @@ export class DocumentParsingModule {
 		zip: JSZip,
 		slidePath: string,
 		slideXml: string,
-		slideNumber: number
+		slideNumber: number,
+		ctx: ZipReadContext
 	): Promise<EmbeddedImage[]> {
-		const relsXml = await this._readSlideRels(zip, slidePath);
+		const relsXml = await this._readSlideRels(zip, slidePath, ctx);
 		if (!relsXml) {
 			return [];
 		}
@@ -1226,12 +1497,9 @@ export class DocumentParsingModule {
 		}
 
 		// Preserve on-slide order via blip embeds; ignore duplicate references.
-		const embedRegex = /r:embed="([^"]+)"/g;
 		const seen = new Set<string>();
 		const orderedRelIds: string[] = [];
-		let match: RegExpExecArray | null;
-		while ((match = embedRegex.exec(slideXml)) !== null) {
-			const relId = match[1];
+		for (const relId of readEmbedIds(slideXml)) {
 			if (relIdToTarget.has(relId) && !seen.has(relId)) {
 				seen.add(relId);
 				orderedRelIds.push(relId);
@@ -1242,12 +1510,24 @@ export class DocumentParsingModule {
 		for (const relId of orderedRelIds) {
 			const target = relIdToTarget.get(relId)!;
 			const mediaPath = this._resolveZipPath(baseDir, target);
-			const mimeType = this._imageMimeFromPath(mediaPath);
-			if (!this._isDescribableImage(mimeType)) {
+			if (!this._isDescribableImage(this._imageMimeFromPath(mediaPath))) {
 				continue; // Skip vector/unknown formats (e.g. EMF/WMF) vision models can't read.
 			}
-			const data = await zip.file(mediaPath)?.async('nodebuffer');
+			const declared = (zip.file(mediaPath) as any)?._data?.uncompressedSize;
+			if (typeof declared === 'number' && declared > this.limits.maxImageBytes) {
+				this.logger.warn('Embedded image is larger than limits.maxImageBytes; skipping', {
+					slideNumber,
+					image: mediaPath,
+					bytes: declared,
+				});
+				continue;
+			}
+			const data = await this._readZipBytes(zip, mediaPath, ctx);
 			if (!data) {
+				continue;
+			}
+			const mimeType = await this._checkEmbeddedImage(data, ctx.filePath, mediaPath);
+			if (!mimeType) {
 				continue;
 			}
 			images.push({
@@ -1285,36 +1565,19 @@ export class DocumentParsingModule {
 	/** Reads the `.rels` file associated with a slide, if present. */
 	private async _readSlideRels(
 		zip: JSZip,
-		slidePath: string
+		slidePath: string,
+		ctx: ZipReadContext
 	): Promise<string | undefined> {
 		const dir = slidePath.substring(0, slidePath.lastIndexOf('/'));
 		const file = slidePath.substring(slidePath.lastIndexOf('/') + 1);
-		return zip.file(`${dir}/_rels/${file}.rels`)?.async('string');
+		return this._readZipText(zip, `${dir}/_rels/${file}.rels`, ctx);
 	}
 
 	/** Parses OOXML relationship entries into {id, type, target} records. */
 	private _parseRelationships(
 		relsXml: string
 	): Array<{ id: string; type: string; target: string }> {
-		const rels: Array<{ id: string; type: string; target: string }> = [];
-		const relRegex = /<Relationship\b[^>]*\/?>/g;
-		let match: RegExpExecArray | null;
-		while ((match = relRegex.exec(relsXml)) !== null) {
-			const tag = match[0];
-			const id = this._attr(tag, 'Id');
-			const type = this._attr(tag, 'Type');
-			const target = this._attr(tag, 'Target');
-			if (id && type && target) {
-				rels.push({ id, type, target });
-			}
-		}
-		return rels;
-	}
-
-	/** Reads a single double-quoted attribute value from an XML tag string. */
-	private _attr(tag: string, name: string): string | undefined {
-		const match = tag.match(new RegExp(`\\b${name}="([^"]*)"`));
-		return match ? match[1] : undefined;
+		return readRelationships(relsXml);
 	}
 
 	/**
@@ -1383,6 +1646,10 @@ export class DocumentParsingModule {
 		try {
 			// 1. Read HTML file content
 			const htmlContent = await fs.readFile(filePath, 'utf-8');
+			const depth = estimateHtmlNestingDepth(htmlContent, this.limits.maxHtmlNestingDepth);
+			if (depth > this.limits.maxHtmlNestingDepth) {
+				throw new DocumentLimitError('maxHtmlNestingDepth', this.limits.maxHtmlNestingDepth, undefined, filePath, 'Element nesting depth');
+			}
 
 			// 2. Convert HTML to Markdown
 			const markdownContent = this.turndownService.turndown(htmlContent);
@@ -1391,9 +1658,12 @@ export class DocumentParsingModule {
 				return markdownContent;
 			} else {
 				// 3. Convert Markdown to Text
-				return markdownToText(markdownContent);
+				return markdownToPlainText(markdownContent);
 			}
 		} catch (error) {
+			if (error instanceof DocumentLimitError) {
+				throw error;
+			}
 			this.logger.error('HTML parsing failed', { filePath, error });
 			throw new ParsingError('Failed to parse HTML file', filePath, error);
 		}
@@ -1413,7 +1683,7 @@ export class DocumentParsingModule {
 				return markdownContent;
 			} else {
 				// 2. Convert Markdown to Text
-				return markdownToText(markdownContent);
+				return markdownToPlainText(markdownContent);
 			}
 		} catch (error) {
 			this.logger.error('Markdown parsing/reading failed', { filePath, error });

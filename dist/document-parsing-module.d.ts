@@ -7,6 +7,8 @@ export declare class DocumentParsingModule {
     private config;
     private logger;
     private turndownService;
+    private limits;
+    private fileTypeModule?;
     /**
      * Creates an instance of DocumentParsingModule.
      *
@@ -23,6 +25,38 @@ export declare class DocumentParsingModule {
      * @throws {ParsingError} If an error occurs during file access or parsing.
      */
     parse(input: ParseInput, outputFormat: SupportedOutputFormat): Promise<ParsingResult>;
+    /**
+     * Creates the HTML-to-Markdown converter. Content of non-text elements
+     * (scripts, styles, embedded objects) is dropped, links keep their text
+     * but lose targets with an unexpected scheme, and with `escapeHtml` a `<`
+     * in text is written as `\<`.
+     */
+    private _createTurndownService;
+    /** Applies `escapeHtml` to an image description, when enabled. */
+    private _descriptionText;
+    /** Loads the ESM-only `file-type` package once (via the Function constructor so tsc keeps it a dynamic import). */
+    private _loadFileType;
+    /**
+     * Checks an embedded image before it goes to the describer: it must be
+     * within `maxImageBytes` and its bytes must be a raster image a vision
+     * model can read. Returns the MIME type sniffed from the bytes, or
+     * undefined to skip the image.
+     */
+    private _checkEmbeddedImage;
+    /**
+     * Opens a DOCX or PPTX archive and checks its entry count and declared
+     * uncompressed sizes against the limits.
+     */
+    private _openZip;
+    /**
+     * Reads one archive entry, stopping as soon as it grows past
+     * `maxZipEntryBytes` or the archive's reads pass `maxZipTotalBytes`
+     * (the sizes declared in an archive can be wrong). Returns undefined when
+     * the entry does not exist.
+     */
+    private _readZipBytes;
+    /** Reads one archive entry as UTF-8 text (see {@link _readZipBytes}). */
+    private _readZipText;
     /**
      * Detects the file type using MIME type first, then falling back to extension.
      * @param filePath The path to the file.
@@ -65,6 +99,9 @@ export declare class DocumentParsingModule {
      * a paragraph boundary; it defaults to 1 (append) when text geometry is
      * unavailable.
      */
+    private _openPdfjsDocument;
+    /** Refuses a PDF with more pages than `maxPages`, before any text extraction. */
+    private _checkPdfPageCount;
     private _extractPdfImages;
     /**
      * Multiplies the current transformation matrix by a pdfjs `transform`
@@ -159,8 +196,6 @@ export declare class DocumentParsingModule {
     private _readSlideRels;
     /** Parses OOXML relationship entries into {id, type, target} records. */
     private _parseRelationships;
-    /** Reads a single double-quoted attribute value from an XML tag string. */
-    private _attr;
     /**
      * Resolves an OOXML relationship target (which may be relative, e.g.
      * `../media/image1.png`) against a base directory into a normalized zip path.

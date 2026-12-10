@@ -15,7 +15,11 @@ export {
 	ImageDescriber,
 	ParsedSlide,
 	SlideCallback,
+	DocumentParsingLimits,
 } from './types';
 
+// Default size limits (see DocumentParsingConfig.limits)
+export { DEFAULT_DOCUMENT_PARSING_LIMITS } from './limits';
+
 // Export custom error types
-export { ParsingError, UnsupportedFileTypeError } from './error';
+export { ParsingError, UnsupportedFileTypeError, DocumentLimitError } from './error';
